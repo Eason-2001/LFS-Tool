@@ -212,6 +212,7 @@ let timerId = null
 let dealTimer = null
 let dealSeq = 0
 let cardId = 0
+let deadlockTimer = null
 
 // 礼花粒子引擎
 let fxRaf = null
@@ -272,6 +273,7 @@ function buildDeck() {
 function newGame() {
   stopTimer()
   stopCelebration()
+  if (deadlockTimer) { clearTimeout(deadlockTimer); deadlockTimer = null }
   if (dealTimer) { clearTimeout(dealTimer); dealTimer = null }
   const deck = buildDeck()
   columns.value = Array.from({ length: COLS }, () => [])
@@ -377,6 +379,7 @@ function doMove(srcCol, idx, tcol, count) {
   selected.value = null
   checkFoundation(tcol)
   checkFoundation(srcCol)
+  scheduleDeadlockCheck()
 }
 
 function checkFoundation(col) {
@@ -430,6 +433,7 @@ function sendHome(col, group) {
           startCelebration()
         } else {
           checkFoundation(col)
+          scheduleDeadlockCheck()
         }
       }, total)
     })
@@ -476,17 +480,26 @@ function onDragMove(e) {
   drag.value.moved = true
 }
 
+// 落点判定只认水平位置：长列的容器高度撑不住真实牌长，用矩形判高会把列底的牌漏掉
 function columnAt(x, y) {
-  const padX = 16 // 水平吸附范围：拖到列附近即可放下
-  const padY = 12
+  if (y < 0 || y > window.innerHeight) return -1
+  // 拖到右下牌堆上放开时不算落列，避免误落到最右一列
+  const stockEl = document.querySelector('.stock-pile')
+  if (stockEl) {
+    const sr = stockEl.getBoundingClientRect()
+    if (x >= sr.left && x <= sr.right && y >= sr.top && y <= sr.bottom) return -1
+  }
+  let best = -1
+  let bestDist = Infinity
   for (let c = 0; c < COLS; c++) {
     const el = colEls.value[c]
     if (!el) continue
     const r = el.getBoundingClientRect()
-    // 纵向下界放宽：牌堆较长时指针落在列底附近仍能命中该列
-    if (x >= r.left - padX && x <= r.right + padX && y >= r.top - padY && y <= r.bottom + 120) return c
+    const d = Math.abs(x - (r.left + r.width / 2))
+    // 吸附到最近的列：半个牌宽加半个列间距，列与列之间不留死区
+    if (d <= r.width * 0.75 && d < bestDist) { bestDist = d; best = c }
   }
-  return -1
+  return best
 }
 
 function onDragUp(e) {
@@ -547,7 +560,136 @@ function dealStock() {
   setTimeout(() => {
     sent.forEach(k => { k.fly = false })
     fly.value = false
+    scheduleDeadlockCheck()
   }, COLS * 40 + 550)
+  for (let c = 0; c < COLS; c++) checkFoundation(c)
+}
+
+// ---------- 死局检测与救援重排 ----------
+// 从 idx 起到列尾是否全程点数连续递减（且都是正面）
+function isRun(pile, idx) {
+  for (let k = idx; k < pile.length; k++) {
+    if (!pile[k].faceUp) return false
+    if (k > idx && pile[k].rank !== pile[k - 1].rank - 1) return false
+  }
+  return true
+}
+
+// 是否还存在至少一个有效移动；整列搬到空列属等价移动，不算出路
+function hasAnyMove(list = columns.value) {
+  for (let from = 0; from < COLS; from++) {
+    const pile = list[from]
+    if (!pile.length) continue
+    for (let idx = pile.length - 1; idx >= 0; idx--) {
+      if (!pile[idx].faceUp) break
+      if (!isRun(pile, idx)) break
+      const head = pile[idx]
+      const wholePile = idx === 0
+      for (let to = 0; to < COLS; to++) {
+        if (to === from) continue
+        const dest = list[to]
+        if (!dest.length) {
+          // 整列原样搬到空列，局面等价，不算有效出路
+          if (!wholePile) return true
+          continue
+        }
+        const top = dest[dest.length - 1]
+        if (top.faceUp && top.rank === head.rank + 1) return true
+      }
+    }
+  }
+  return false
+}
+
+// 这一轮牌堆能不能发：还有牌，且十列全部非空
+function canDealNext(list = columns.value, stockLen = stock.value.length) {
+  return stockLen >= 10 && list.every((p) => p.length > 0)
+}
+
+function scheduleDeadlockCheck() {
+  if (deadlockTimer) clearTimeout(deadlockTimer)
+  deadlockTimer = setTimeout(checkDeadlock, 640)
+}
+
+function checkDeadlock() {
+  deadlockTimer = null
+  if (status.value !== 'play' || dealing.value || fly.value || homeAnim.value) return
+  if (drag.value) { scheduleDeadlockCheck(); return }
+  // 还能补牌，或还有可移动的牌，就不算死局
+  if (canDealNext() || hasAnyMove()) return
+  rescueShuffle()
+}
+
+// 无解时把剩余的牌重新铺开，保证玩家总有下一步可走
+function rescueShuffle() {
+  const all = []
+  for (const pile of columns.value) for (const card of pile) all.push(card)
+  if (all.length < 2) return
+
+  let built = null
+  for (let attempt = 0; attempt < 60 && !built; attempt++) {
+    const pool = all.slice()
+    for (let i = pool.length - 1; i > 0; i--) {
+      const j = (Math.random() * (i + 1)) | 0
+      const t = pool[i]; pool[i] = pool[j]; pool[j] = t
+    }
+    const cols = Array.from({ length: COLS }, () => [])
+    // 先保底每列至少一张，避免重排后又是一堆空列
+    let guard = 0
+    while (cols.some((p) => p.length === 0) && pool.length && guard++ < COLS * 2) {
+      const c = cols.findIndex((p) => p.length === 0)
+      const card = pool.pop()
+      card.faceUp = true
+      cols[c].push(card)
+    }
+    // 余下的牌优先接到比自己大一点的牌下面，制造能继续接龙的牌面
+    while (pool.length) {
+      const card = pool.pop()
+      card.faceUp = true
+      let target = -1
+      if (Math.random() < 0.7) {
+        for (let c = 0; c < COLS; c++) {
+          const p = cols[c]
+          const top = p[p.length - 1]
+          if (top && top.faceUp && top.rank === card.rank + 1) { target = c; break }
+        }
+      }
+      if (target < 0) {
+        let min = Infinity
+        for (let c = 0; c < COLS; c++) {
+          if (cols[c].length < min) { min = cols[c].length; target = c }
+        }
+      }
+      cols[target].push(card)
+    }
+    if (canDealNext(cols) || hasAnyMove(cols)) built = cols
+  }
+  if (!built) {
+    // 兜底：按点数降序轮流分配到各列，让各列顶牌点数错开，几乎总能重新接起来
+    const sorted = all.slice().sort((a, b) => b.rank - a.rank)
+    const cols = Array.from({ length: COLS }, () => [])
+    sorted.forEach((card, i) => { card.faceUp = true; cols[i % COLS].push(card) })
+    if (canDealNext(cols) || hasAnyMove(cols)) built = cols
+  }
+  if (!built) {
+    showHint('这一局已经没有可行走法了，点「重开」换一局')
+    return
+  }
+
+  for (const pile of built) {
+    for (const card of pile) {
+      card.faceUp = true
+      card.fly = false
+      card.home = false
+      card.dealIndex = 0
+      card.fx = null
+      card.fy = null
+      card.hx = null
+      card.hy = null
+    }
+  }
+  columns.value = built
+  showHint('这一局已经无解，已为你重排剩余的牌')
   for (let c = 0; c < COLS; c++) checkFoundation(c)
 }
 
@@ -688,6 +830,7 @@ onBeforeUnmount(() => {
   stopCelebration()
   if (dealTimer) clearTimeout(dealTimer)
   if (hintTimer) clearTimeout(hintTimer)
+  if (deadlockTimer) clearTimeout(deadlockTimer)
   window.removeEventListener('pointermove', onDragMove)
 })
 </script>
