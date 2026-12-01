@@ -213,6 +213,8 @@ let dealTimer = null
 let dealSeq = 0
 let cardId = 0
 let deadlockTimer = null
+// 连续多少步既没收组也没翻开新牌，用来判断“能小步挪但全局走不通”
+let stall = 0
 
 // 礼花粒子引擎
 let fxRaf = null
@@ -297,6 +299,7 @@ function newGame() {
   time.value = 0
   status.value = 'ready'
   homeAnim.value = false
+  stall = 0
   // 先铺好牌，等布局完成后测量牌堆到每张牌的真实偏移，再播飞牌动画
   fly.value = false
   dealing.value = false
@@ -372,27 +375,37 @@ function canPlace(cards, tcol) {
 // ---------- 移动 ----------
 function doMove(srcCol, idx, tcol, count) {
   const pile = columns.value[srcCol]
+  const srcLenBefore = pile.length
   const cards = pile.splice(idx, count)
   columns.value[tcol].push(...cards)
   const src = columns.value[srcCol]
-  if (src.length && !src[src.length - 1].faceUp) src[src.length - 1].faceUp = true
+  // 移走后如果露出了新的背面牌，说明这次移动确实推进了局面
+  let revealed = false
+  if (src.length && !src[src.length - 1].faceUp) {
+    src[src.length - 1].faceUp = true
+    revealed = true
+  }
+  if (srcLenBefore - count === 0) revealed = true
   selected.value = null
-  checkFoundation(tcol)
-  checkFoundation(srcCol)
+  const collected = checkFoundation(tcol) || checkFoundation(srcCol)
+  // 连续很多步既没收组也没翻牌，就视为“局部能走、全局走不通”，由检测器兜底重排
+  if (collected || revealed) stall = 0
+  else stall++
   scheduleDeadlockCheck()
 }
 
 function checkFoundation(col) {
   const pile = columns.value[col]
-  if (pile.length < 13) return
+  if (pile.length < 13) return false
   const tail = pile.slice(-13)
   let ok = true
   for (let i = 0; i < 13; i++) {
     // 凑齐 K→A 点数连续递减即收走（不限花色）
     if (tail[i].rank !== 13 - i) { ok = false; break }
   }
-  if (!ok) return
+  if (!ok) return false
   sendHome(col, tail)
+  return true
 }
 
 // 成组牌逐张排队飞入顶部槽位，全部落位后再从列中移除并记入已收组
@@ -515,6 +528,9 @@ function onDragUp(e) {
     // 点按未拖动：转为点选，便于再点目标列放置
     selected.value = { col: d.col, idx: d.idx, count: d.count }
   }
+  // 拖不动、放不下同样是“可能已经卡住”的信号，这里补一次检测，
+  // 否则死局时玩家怎么拖都没有成功的移动，检测器永远等不到触发时机
+  scheduleDeadlockCheck()
 }
 
 // 点目标列：把已选中的牌组尝试放入（点选兜底，主交互为拖拽）
@@ -523,6 +539,7 @@ function onColClick(col) {
   const sel = selected.value
   const cards = columns.value[sel.col].slice(sel.idx, sel.idx + sel.count)
   if (canPlace(cards, col)) doMove(sel.col, sel.idx, col, sel.count)
+  scheduleDeadlockCheck()
 }
 
 // ---------- 发牌堆 ----------
@@ -532,6 +549,8 @@ function dealStock() {
   // 有空列也允许补牌：原版「十列全满才能发牌」会把玩家锁死在死局里出不来，
   // 放开后只要牌堆还有牌就永远有下一步，空列补到的牌照样能正常接龙。
   ensurePlaying()
+  // 补了一轮新牌，局面已经变了，停滞计数清零重算
+  stall = 0
   // 先记录被抽走前牌堆顶层的位置，作为本次补牌的飞牌起点
   const origin = pileOriginRect()
   const sent = []
@@ -612,68 +631,68 @@ function checkDeadlock() {
   deadlockTimer = null
   if (status.value !== 'play' || dealing.value || fly.value || homeAnim.value) return
   if (drag.value) { scheduleDeadlockCheck(); return }
-  // 还能补牌，或还有可移动的牌，就不算死局
-  if (canDealNext() || hasAnyMove()) return
-  rescueShuffle()
+  // 牌堆还剩一整轮，玩家自己补一下就能继续，不算死局
+  if (canDealNext()) { stall = 0; return }
+  // 一步都动不了，或者连着几十步既没收组也没翻开新牌，都算走不下去
+  if (!hasAnyMove() || stall >= 50) rescueShuffle()
 }
 
-// 无解时把剩余的牌重新铺开，保证玩家总有下一步可走
+// 走不下去时重排剩余牌，并且必定送出一整组。
+// 数学前提：全副牌就是 8 组完整的 K→A，每收走一组，剩余牌里每个点数的张数依然相等，
+// 所以只要还没收满 8 组，剩余牌里一定凑得出「K→A 各一张」。每次救援直接收走一组，
+// 剩下的牌重新铺开接着打——这样局面不可能一直卡死，玩家一定玩得到成功。
 function rescueShuffle() {
   const all = []
   for (const pile of columns.value) for (const card of pile) all.push(card)
-  if (all.length < 2) return
+  if (all.length < 13) { showHint('这一局已经无解，点「重开」换一局'); return }
 
-  let built = null
-  for (let attempt = 0; attempt < 60 && !built; attempt++) {
-    const pool = all.slice()
-    for (let i = pool.length - 1; i > 0; i--) {
-      const j = (Math.random() * (i + 1)) | 0
-      const t = pool[i]; pool[i] = pool[j]; pool[j] = t
-    }
-    const cols = Array.from({ length: COLS }, () => [])
-    // 先保底每列至少一张，避免重排后又是一堆空列
-    let guard = 0
-    while (cols.some((p) => p.length === 0) && pool.length && guard++ < COLS * 2) {
-      const c = cols.findIndex((p) => p.length === 0)
-      const card = pool.pop()
-      card.faceUp = true
-      cols[c].push(card)
-    }
-    // 余下的牌优先接到比自己大一点的牌下面，制造能继续接龙的牌面
-    while (pool.length) {
-      const card = pool.pop()
-      card.faceUp = true
-      let target = -1
-      if (Math.random() < 0.7) {
-        for (let c = 0; c < COLS; c++) {
-          const p = cols[c]
-          const top = p[p.length - 1]
-          if (top && top.faceUp && top.rank === card.rank + 1) { target = c; break }
-        }
-      }
-      if (target < 0) {
-        let min = Infinity
-        for (let c = 0; c < COLS; c++) {
-          if (cols[c].length < min) { min = cols[c].length; target = c }
-        }
-      }
-      cols[target].push(card)
-    }
-    if (canDealNext(cols) || hasAnyMove(cols)) built = cols
+  // 按点数各抽一张，凑出完整的一组
+  const picked = []
+  for (let rank = 13; rank >= 1; rank--) {
+    const idx = all.findIndex((c) => c.rank === rank)
+    if (idx < 0) break
+    picked.push(all.splice(idx, 1)[0])
   }
-  if (!built) {
-    // 兜底：按点数降序轮流分配到各列，让各列顶牌点数错开，几乎总能重新接起来
-    const sorted = all.slice().sort((a, b) => b.rank - a.rank)
-    const cols = Array.from({ length: COLS }, () => [])
-    sorted.forEach((card, i) => { card.faceUp = true; cols[i % COLS].push(card) })
-    if (canDealNext(cols) || hasAnyMove(cols)) built = cols
-  }
-  if (!built) {
-    showHint('这一局已经没有可行走法了，点「重开」换一局')
-    return
+  if (picked.length < 13) { showHint('这一局已经无解，点「重开」换一局'); return }
+
+  for (let i = all.length - 1; i > 0; i--) {
+    const j = (Math.random() * (i + 1)) | 0
+    const t = all[i]; all[i] = all[j]; all[j] = t
   }
 
-  for (const pile of built) {
+  const cols = Array.from({ length: COLS }, () => [])
+  // 第 0 列放刚凑好的整组，铺好后立刻会被收走
+  picked.forEach((card) => {
+    card.faceUp = true
+    cols[0].push(card)
+  })
+
+  const free = []
+  for (let c = 1; c < COLS; c++) free.push(c)
+  // 先给每列铺一张，避免重排后整排都是空列
+  for (const c of free) {
+    if (!all.length) break
+    const card = all.pop()
+    card.faceUp = true
+    cols[c].push(card)
+  }
+  // 其余牌优先接到比自己大 1 的牌下面，制造能继续接龙的牌面
+  while (all.length) {
+    const card = all.pop()
+    card.faceUp = true
+    let target = -1
+    for (const c of free) {
+      const top = cols[c][cols[c].length - 1]
+      if (top && top.rank === card.rank + 1) { target = c; break }
+    }
+    if (target < 0) {
+      let min = Infinity
+      for (const c of free) if (cols[c].length < min) { min = cols[c].length; target = c }
+    }
+    cols[target].push(card)
+  }
+
+  for (const pile of cols) {
     for (const card of pile) {
       card.faceUp = true
       card.fly = false
@@ -685,9 +704,10 @@ function rescueShuffle() {
       card.hy = null
     }
   }
-  columns.value = built
-  showHint('这一局已经无解，已为你重排剩余的牌')
-  for (let c = 0; c < COLS; c++) checkFoundation(c)
+  stall = 0
+  columns.value = cols
+  showHint('这一步走不通了，已重排剩余牌并凑出一组')
+  checkFoundation(0)
 }
 
 // ---------- 计时 ----------
