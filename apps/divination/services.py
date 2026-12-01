@@ -2,6 +2,7 @@
 # 所有 appKey 只留在后端环境变量，前端不直接接触第三方服务
 import json
 import random
+import re
 
 import requests
 from django.conf import settings
@@ -229,7 +230,8 @@ def get_tarot_card(card_id, upright):
 
 # ---------- 大模型个性化解读（DeepSeek，OpenAI 兼容；未配置则回退本地牌意） ----------
 
-LLM_TIMEOUT = 20
+LLM_TIMEOUT = 25
+LLM_RETRY = 2
 
 SUIT_LABEL = {
     "major": "大阿卡纳",
@@ -239,12 +241,174 @@ SUIT_LABEL = {
     "pents": "星币",
 }
 
+# 本地兜底时用来判断牌意正负倾向的词表
+POSITIVE_WORDS = (
+    "成功", "顺利", "达成", "收获", "稳定", "肯定", "前进", "清晰",
+    "兑现", "成长", "突破", "回升", "信任", "丰盛", "喜悦", "掌控",
+)
+NEGATIVE_WORDS = (
+    "延误", "受阻", "落空", "冲突", "损失", "混乱", "拖延", "失败",
+    "受限", "消耗", "焦虑", "失控", "停滞", "失衡", "压抑", "错过",
+)
+
+
+def _extract_json(content):
+    """从模型返回里取出 JSON 对象；容忍 ```json 围栏、前后多余文字和不规范的转义"""
+    text = (content or "").strip()
+    if not text:
+        return None
+    if text.startswith("```"):
+        text = text.strip("`")
+        if text[:4].lower() == "json":
+            text = text[4:]
+        text = text.strip()
+    candidates = [text]
+    start, end = text.find("{"), text.rfind("}")
+    if start >= 0 and end > start:
+        candidates.append(text[start : end + 1])
+    for item in candidates:
+        # strict=False 允许字符串里出现真实换行等控制字符，模型偶尔会这样写
+        for kwargs in ({"strict": False}, {}):
+            try:
+                parsed = json.loads(item, **kwargs)
+            except ValueError:
+                continue
+            if isinstance(parsed, dict):
+                return parsed
+    return None
+
+
+_FIELD_RE = {
+    "verdict": r'"verdict"\s*:\s*"((?:[^"\\]|\\.)*)"',
+    "summary": r'"summary"\s*:\s*"((?:[^"\\]|\\.)*)"',
+}
+
+
+def _salvage_fields(content):
+    """JSON 整体解析失败时，按字段把 verdict / summary / cards 抢回来。
+
+    这样即便模型少个括号、多半句废话，也不会把整坨原始 JSON 丢给用户看。
+    """
+    text = content or ""
+    found = {}
+    for key, pattern in _FIELD_RE.items():
+        match = re.search(pattern, text, re.S)
+        if match:
+            try:
+                found[key] = json.loads('"' + match.group(1) + '"')
+            except ValueError:
+                found[key] = match.group(1)
+    cards_match = re.search(r'"cards"\s*:\s*\[(.*?)\]', text, re.S)
+    if cards_match:
+        items = []
+        for m in re.finditer(r'"((?:[^"\\]|\\.)*)"', cards_match.group(1), re.S):
+            try:
+                items.append(json.loads('"' + m.group(1) + '"'))
+            except ValueError:
+                items.append(m.group(1))
+        if items:
+            found["cards"] = items
+    return found
+
+
+def _tone_score(card):
+    """按牌意文字的正负倾向粗打分，供本地兜底给出一个明确方向"""
+    text = f"{card.get('reading') or ''} {card.get('keywords') or ''}"
+    score = 0
+    for w in POSITIVE_WORDS:
+        if w in text:
+            score += 1
+    for w in NEGATIVE_WORDS:
+        if w in text:
+            score -= 1
+    return score
+
+
+def build_local_analysis(cards, question):
+    """大模型不可用（未配置 Key / 超时 / 解析失败）时的本地兜底解读。
+
+    用牌库标准牌意拼出逐牌解读与整体结论，保证前端永远有内容可展示，
+    不会出现“点了抽牌却什么答案都没弹出来”的情况。
+    """
+    q = (question or "").strip() or "你现在想问的事"
+    q_short = q[:40]
+
+    # 结论方向主要由「现在 / 未来」这两张定，单牌直接看那一张
+    weights = []
+    for idx, c in enumerate(cards):
+        w = 2 if idx == len(cards) - 1 else 1
+        weights.append(_tone_score(c) * w)
+    total = sum(weights)
+    if total > 0:
+        verdict = f"关于「{q_short}」：牌面整体偏向有推进空间，但节奏偏慢，接下来两到三周是观察窗口。"
+    elif total < 0:
+        verdict = f"关于「{q_short}」：牌面提示现在卡在某个环节上，这两到三周内先别硬推。"
+    else:
+        verdict = f"关于「{q_short}」：牌面信号一半一半，结果取决于你接下来两周先动哪一步。"
+
+    card_texts = []
+    for c in cards:
+        dir_cn = "正位" if c["upright"] else "逆位"
+        kw = str(c.get("keywords") or "").replace("·", "、")
+        reading = str(c.get("reading") or "").strip()
+        tone = _tone_score(c)
+        if tone > 0:
+            move = "顺着这条往下做，把这一步先完成再看反应，别在同一件事上反复加码。"
+        elif tone < 0:
+            move = "先停下来核对：这件事上有没有一个你能立刻查清的事实（对方态度、流程到哪一步、钱和时间够不够），查清再决定要不要继续。"
+        else:
+            move = "把这件事拆成一件明天能做完的小动作，做完按结果再定下一步。"
+        card_texts.append(
+            f"「{c['position']}」位置是{c['name']}（{dir_cn}，关键词：{kw}）。"
+            f"这张牌指出的具体信号是：{reading}"
+            f" 对应到你问的这件事，{move}"
+        )
+
+    if len(cards) == 1:
+        one = cards[0]
+        dir_cn = "正位" if one["upright"] else "逆位"
+        summary = (
+            f"关于「{q_short}」，这次抽到的是{one['name']}（{dir_cn}），"
+            f"牌面说的是：{str(one.get('reading') or '').strip()} "
+            f"接下来两到三周，就按这个方向做一件具体的事、看一个具体反馈，"
+            f"别把它当成最终结论，当成这段时间的行动提示。"
+        )
+    else:
+        chain = "；".join(
+            f"{c['position']}是{c['name']}{'正位' if c['upright'] else '逆位'}，"
+            f"指向{str(c.get('reading') or '').strip()}"
+            for c in cards
+        )
+        summary = (
+            f"关于「{q_short}」，三张牌连起来是：{chain}。"
+            f"接下来两周先动「现在」这一张指向的点，它是最卡的地方；"
+            f"「未来」那张是照这个节奏走下去大概会到的结果，可以拿来验证你判断得对不对。"
+        )
+    return {"verdict": verdict, "cards": card_texts, "summary": summary}
+    return {"verdict": "", "cards": card_texts, "summary": summary}
+
+
+SYSTEM_PROMPT = (
+    "你是一位做过上万次面对面咨询的塔罗师，说话直接、落地，专门把牌面对应用户当下的具体处境。\n"
+    "硬性要求：\n"
+    "1. 先答后论。第一句必须正面回答用户提出的那个问题，能判断就判断（例如“偏向会成”“这两三周内不适合动”“对方目前没有主动的意愿”），"
+    "不许先讲牌的历史、不许反问用户、不许用“要看具体情况/因人而异/取决于你自己”这类话开头。\n"
+    "2. 每张牌都必须写满四件事：牌名与正逆位 → 这张牌本身的意象说明什么状态 → 这个状态对应到用户问题的哪个具体方面 → "
+    "一条明天就能执行的动作（要说清“做什么、对谁、说什么或准备什么”，不能只写“多沟通”“调整心态”）。\n"
+    "3. 绝对禁止这些万能句式：保持平常心、顺其自然、一切都会好起来、相信自己的直觉、多沟通多包容、"
+    "机会与挑战并存、时间会给你答案、心态最重要、跟随内心的声音、该来的总会来。\n"
+    "4. 该给概率就给概率（例如“七成概率对方近期不会回消息”“大概率还要再等两到四周”），但必须给倾向，不许两头都说。\n"
+    "5. 用户问题只要涉及时间，就要给一个可以核对的时间窗（例如“接下来两到三周”“这个月内”）。\n"
+    "6. 语言口语化，不堆“能量场、宇宙、高频、频率”这类玄学词，不用排比句凑字数。\n"
+    "7. 不替用户做重大决定（分手、辞职、投资），但要明确告诉他现在该做什么、不该做什么。"
+)
+
 
 def analyze_tarot(cards, question, spread_label=""):
-    """结合用户提问与抽到的牌，调用大模型生成个性化解读。
+    """结合用户提问与抽到的牌，调用大模型生成具体解读。
 
-    返回 {"cards": [每牌分析...], "summary": "整体建议"}；逐牌分析可能为 None（回退静态牌意）。
-    未配置 Key / 调用异常 / 解析失败时返回 None，由调用方走本地静态兜底。
+    返回 {"verdict": 一句话结论, "cards": [每牌分析...], "summary": 整体结论}；
+    Key 未配置 / 多次调用失败时返回 None，由调用方改用 build_local_analysis 兜底。
     """
     if not getattr(settings, "LLM_API_KEY", ""):
         return None
@@ -260,70 +424,65 @@ def analyze_tarot(cards, question, spread_label=""):
         )
     cards_block = "\n".join(suit_rows)
 
-    system_prompt = (
-        "你是一位经验丰富、善于结合实际情境的塔罗牌咨询师。请紧扣用户提出的问题和抽到的牌，"
-        "给出具体、落到实处的解读。要求：\n"
-        "1. 围绕问题展开，把牌义对应到用户当前处境的具体方面（如感情、工作、财务、心态等），不要泛泛而谈；\n"
-        "2. 每张牌要点明它在该位置上反映出的具体状态、信号或倾向，再给出一条可参考的行动方向；\n"
-        "3. 避免空泛套话（如“保持平常心”“顺其自然”“一切都会好起来”），不做宿命式断言，不替用户做重大决定；\n"
-        "4. 语言通俗、少堆术语，但分析要有细节、有针对性。"
-    )
+    card_slots = ", ".join(f'"第{i}张牌分析"' for i in range(1, len(cards) + 1))
     user_prompt = (
         f"牌阵：{spread_label or '未指定'}\n"
         f"用户提问：{question}\n\n"
         f"抽到的牌（按位置顺序）：\n{cards_block}\n\n"
-        "请只输出一个 JSON 对象，不要多余解释，格式为：\n"
-        '{"cards": ['
-        '"第1张牌分析：结合它在「位置」上的含义，说明反映出的具体现状/信号、对应到问题的哪个方面，'
-        '并给一条可参考的小建议；2-4 句话，避免空话", '
-        '"第2张牌……", ...], '
-        '"summary": "结合全部牌直接回应用户问题：给出明确的整体倾向和行动方向，2-3 句话，不要空泛安慰"}\n'
-        "cards 数组长度必须与牌数一致。"
+        "请只输出一个 JSON 对象，不要任何多余文字，格式为：\n"
+        f'{{"verdict": "三十字内，直接回答用户的问题：给判断和最关键的那条理由", '
+        f'"cards": [{card_slots}], '
+        '"summary": "针对提问的完整结论，三到五句：先明确回答能不能/该不该/什么时候，再给两到三条具体的下一步动作，'
+        '动作要能照着做，并带上时间窗"}\n'
+        f"cards 数组长度必须正好是 {len(cards)}。"
     )
 
     payload = {
         "model": settings.LLM_MODEL,
         "messages": [
-            {"role": "system", "content": system_prompt},
+            {"role": "system", "content": SYSTEM_PROMPT},
             {"role": "user", "content": user_prompt},
         ],
-        "temperature": 0.7,
+        "temperature": 0.4,
+        "max_tokens": 900,
         "stream": False,
     }
     headers = {
         "Authorization": f"Bearer {settings.LLM_API_KEY}",
         "Content-Type": "application/json",
     }
+    endpoint = f"{settings.LLM_API_BASE.rstrip('/')}/chat/completions"
 
-    try:
-        resp = requests.post(
-            f"{settings.LLM_API_BASE.rstrip('/')}/chat/completions",
-            json=payload,
-            headers=headers,
-            timeout=LLM_TIMEOUT,
-        )
-        resp.raise_for_status()
-        data = resp.json()
-        content = data["choices"][0]["message"]["content"]
-    except (requests.RequestException, KeyError, IndexError, ValueError, TypeError):
+    # 偶发超时 / 5xx 直接换一次重试，避免用户侧“等半天什么都没有”
+    content = ""
+    for _ in range(LLM_RETRY):
+        try:
+            resp = requests.post(endpoint, json=payload, headers=headers, timeout=LLM_TIMEOUT)
+            resp.raise_for_status()
+            content = resp.json()["choices"][0]["message"]["content"]
+        except (requests.RequestException, KeyError, IndexError, ValueError, TypeError):
+            content = ""
+            continue
+        if (content or "").strip():
+            break
+
+    if not (content or "").strip():
         return None
 
-    # 模型偶尔会把 JSON 包在 ```json 围栏里，先剥掉
-    content = (content or "").strip()
-    if content.startswith("```"):
-        content = content.strip("`")
-        if content.lower().startswith("json"):
-            content = content[4:]
-        content = content.strip()
-
-    try:
-        parsed = json.loads(content)
-    except ValueError:
-        # JSON 解析失败：整段文本作为整体建议，逐牌回退静态牌意
-        return {"cards": [None] * len(cards), "summary": content}
+    parsed = _extract_json(content)
+    if parsed is None:
+        # 模型没按 JSON 输出：按字段抢救，抢不到就返回 None 交给本地兜底，
+        # 绝不把原始 JSON 文本当成答案展示给用户
+        salvaged = _salvage_fields(content)
+        if not salvaged.get("summary") and not salvaged.get("cards"):
+            return None
+        parsed = salvaged
 
     ai_cards = parsed.get("cards") or []
-    summary = (parsed.get("summary") or "").strip()
+    summary = str(parsed.get("summary") or "").strip()
+    verdict = str(parsed.get("verdict") or "").strip()
     # 长度与牌数对齐：不足补 None，超出截断
     ai_cards = (list(ai_cards) + [None] * len(cards))[: len(cards)]
-    return {"cards": ai_cards, "summary": summary}
+    if not summary:
+        return None
+    return {"verdict": verdict, "cards": ai_cards, "summary": summary}

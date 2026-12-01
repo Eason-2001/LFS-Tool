@@ -99,17 +99,20 @@
         </div>
       </div>
 
-      <!-- 综合解答：结合全部卡牌推算的全局结论（不属于单牌，独立展示） -->
+        <!-- 综合解答：结合全部卡牌推算的全局结论（不属于单牌，独立展示） -->
       <div v-if="stage === 'reveal' && result" class="verdict-wrap">
         <div v-if="verdictStage === 'gathering'" class="verdict-gather">
           <span class="verdict-dot"></span>
           牌面正在汇聚启示…
         </div>
-        <div v-else-if="verdictStage === 'revealed' && result.summary" class="verdict">
+        <div v-else-if="verdictStage === 'revealed'" class="verdict">
           <div class="verdict-ornament">✦</div>
           <h3 class="verdict-title">综合解答</h3>
           <p v-if="question" class="verdict-q">关于「{{ question }}」</p>
-          <p class="verdict-text">{{ result.summary }}</p>
+          <!-- 一句话正面结论：先给判断，再给细节 -->
+          <p v-if="result.verdict" class="verdict-lead">{{ result.verdict }}</p>
+          <p v-if="result.summary" class="verdict-text">{{ result.summary }}</p>
+          <p v-else class="verdict-text">这次的牌面没有取到解读内容，请点右下角「重新抽牌」再试一次。</p>
         </div>
       </div>
 
@@ -121,7 +124,7 @@
           v-model="question"
           class="question-input"
           type="text"
-          maxlength="100"
+          maxlength="200"
           placeholder="请写下你想问的问题（必填）"
         />
       </div>
@@ -502,6 +505,15 @@ async function reveal() {
       stage.value = 'reveal'
       await nextTick()
       dealFlies()
+      // 兜底：万一飞牌计时器被中断，8 秒后也要把综合解答浮现出来
+      shuffleTimers.push(
+        setTimeout(() => {
+          if (verdictStage.value === 'idle' && result.value) {
+            slotDone.value = result.value.cards.map(() => true)
+            scheduleVerdict()
+          }
+        }, 8000),
+      )
     } else {
       errorTip.value = (data && data.message) || '抽牌失败，请再试一次'
     }
@@ -517,7 +529,15 @@ async function reveal() {
 async function dealFlies() {
   await nextTick()
   const box = stageEl.value?.getBoundingClientRect()
-  if (!box) return
+  if (!box) {
+    // 舞台还没量到尺寸时直接跳过动画，但仍要把牌面标记为已落位，
+    // 否则综合解答永远不会浮现（表现为“答案弹不出来”）
+    slotDone.value = result.value.cards.map(() => true)
+    dealt.value = true
+    deckGone.value = true
+    scheduleVerdict()
+    return
+  }
   const slotEls = [...stageEl.value.querySelectorAll('.slot')]
   const deckEls = selected.value.map((idx) =>
     stageEl.value.querySelector(`[data-deck-index="${idx}"]`),
@@ -1295,6 +1315,16 @@ onBeforeUnmount(() => {
   color: #a08fc6;
   font-size: 12px;
   margin-bottom: 8px;
+}
+
+.verdict-lead {
+  color: #ffdf9b;
+  font-size: 15px;
+  font-weight: 600;
+  line-height: 1.75;
+  padding: 6px 0 10px;
+  border-bottom: 1px solid rgba(255, 223, 155, 0.16);
+  margin-bottom: 10px;
 }
 
 .verdict-text {

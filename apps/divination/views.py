@@ -131,20 +131,33 @@ class TarotView(APIView):
         if spread not in services.TAROT_SPREADS:
             return _bad_request("牌阵须为 daily / three / love")
 
-        question = str(request.data.get("question", "")).strip()[:100]
+        question = str(request.data.get("question", "")).strip()[:200]
         if not question:
             return _bad_request("请先写下你想问的问题")
         cfg = services.TAROT_SPREADS[spread]
         cards = services.draw_tarot(spread)
 
-        # 大模型结合提问做个性化解读；未配置 Key / 调用失败时返回 None，逐牌回退静态牌意
+        # 大模型结合提问做个性化解读；未配置 Key / 调用失败时不影响出结果，
+        # 直接用本地牌意兜底，保证前端每次都能拿到可展示的解读
         ai = services.analyze_tarot(cards, question, cfg["label"])
+        if not ai or not (ai.get("summary") or "").strip():
+            ai = services.build_local_analysis(cards, question)
         ai_cards = ai["cards"] if ai else []
         for idx, card in enumerate(cards):
             card["ai_reading"] = ai_cards[idx] if idx < len(ai_cards) else None
         ai_summary = ai["summary"] if ai else ""
+        ai_verdict = ai.get("verdict", "") if ai else ""
+        # 单牌牌阵：模型有时只给整体结论不写逐牌段落，直接拿结论补上，避免弹框里没有个性化解读
+        if len(cards) == 1 and not cards[0].get("ai_reading") and ai_summary:
+            cards[0]["ai_reading"] = ai_summary
 
-        result = {"spread": spread, "cards": cards, "summary": ai_summary}
+        result = {
+            "spread": spread,
+            "question": question,
+            "cards": cards,
+            "verdict": ai_verdict,
+            "summary": ai_summary,
+        }
         summary = f"{cfg['label']} · {cards[0]['name']}"
 
         DivinationRecord.objects.create(

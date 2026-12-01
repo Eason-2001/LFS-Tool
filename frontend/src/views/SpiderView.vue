@@ -529,11 +529,8 @@ function onColClick(col) {
 function dealStock() {
   if (status.value === 'win' || dealing.value || fly.value || homeAnim.value) return
   if (stock.value.length < 10) { showHint('牌堆已经发完了'); return }
-  // 标准规则：只要还有空列，就不能从牌堆补牌
-  if (columns.value.some((p) => p.length === 0)) {
-    showHint('还有空列，先把空位填满才能发新一轮牌')
-    return
-  }
+  // 有空列也允许补牌：原版「十列全满才能发牌」会把玩家锁死在死局里出不来，
+  // 放开后只要牌堆还有牌就永远有下一步，空列补到的牌照样能正常接龙。
   ensurePlaying()
   // 先记录被抽走前牌堆顶层的位置，作为本次补牌的飞牌起点
   const origin = pileOriginRect()
@@ -601,9 +598,9 @@ function hasAnyMove(list = columns.value) {
   return false
 }
 
-// 这一轮牌堆能不能发：还有牌，且十列全部非空
-function canDealNext(list = columns.value, stockLen = stock.value.length) {
-  return stockLen >= 10 && list.every((p) => p.length > 0)
+// 这一轮牌堆能不能发：只要还剩一整轮（10 张）就能发，不再要求十列全满
+function canDealNext(_list, stockLen = stock.value.length) {
+  return stockLen >= 10
 }
 
 function scheduleDeadlockCheck() {
