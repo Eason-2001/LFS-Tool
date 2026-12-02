@@ -462,10 +462,11 @@ function doMove(srcCol, idx, tcol, count) {
   if (srcLenBefore - count === 0) revealed = true
   selected.value = null
   const collected = checkFoundation(tcol) || checkFoundation(srcCol)
-  // 连续很多步既没收组也没翻牌，就视为“局部能走、全局走不通”，由检测器兜底重排
-  if (collected || revealed) stall = 0
+  // 停滞只看「有没有真的收到一组」：翻开背面牌虽然算进展，但玩家可能只是在原地
+  // 来回倒牌、永远凑不齐一组，这种情况也该由检测器介入，不能靠翻牌把计数清掉
+  if (collected) stall = 0
   else stall++
-  if (collected || revealed) idleDeals = 0
+  if (collected) idleDeals = 0
   scheduleDeadlockCheck()
 }
 
@@ -722,8 +723,8 @@ function checkDeadlock() {
   if (drag.value) return
 
   const noMove = !hasAnyMove()
-  // 有牌可走、局面也在推进，就什么都不做
-  if (!noMove && stall < 40) return
+  // 有牌可走、而且最近也收到过组，就什么都不做
+  if (!noMove && stall < 30) return
 
   if (noMove) {
     // 牌堆还剩一整轮，补牌本身就是出路：提示他自己点，不替他重排
@@ -735,7 +736,7 @@ function checkDeadlock() {
     return
   }
 
-  // 还能小步挪，但连着 40 步既没收组也没翻开新牌，全局已经走不通了
+  // 还能小步挪，但连着 30 步一组都没收到，说明已经凑不出东西了
   rescueShuffle()
 }
 
