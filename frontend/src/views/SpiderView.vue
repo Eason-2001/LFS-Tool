@@ -321,10 +321,10 @@ function newGame() {
     }
     if (openingMoves(laid) >= 2) break
   }
+  // dealIndex 在铺牌时就按「第1层扫10列 → 第2层扫10列」的顺序赋好了，
+  // 这里只累计总张数供动画时长使用，绝不能再重新编号，否则发牌顺序会变成一列一列往下发
   dealSeq = 0
-  for (const pile of laid) {
-    for (const card of pile) card.dealIndex = dealSeq++
-  }
+  for (const pile of laid) dealSeq += pile.length
   columns.value = laid
   stock.value = deck
   foundation.value = 0
