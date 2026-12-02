@@ -212,9 +212,12 @@ let timerId = null
 let dealTimer = null
 let dealSeq = 0
 let cardId = 0
-let deadlockTimer = null
+let deadlockTimer = null       // 事件触发的快速检测（防抖）
+let deadlockWatcher = null     // 定时轮询：玩家一动不动时也能发现死局
 // 连续多少步既没收组也没翻开新牌，用来判断“能小步挪但全局走不通”
 let stall = 0
+// 连续几次补牌之后依然一步都走不了，说明这局已经烂掉了
+let idleDeals = 0
 
 // 礼花粒子引擎
 let fxRaf = null
@@ -272,25 +275,57 @@ function buildDeck() {
   return deck
 }
 
+// 统计开局时有多少个“能把列的末尾牌接到另一列”的机会，用来筛掉一上来就干瞪眼的牌局
+function openingMoves(cols) {
+  let n = 0
+  for (let from = 0; from < COLS; from++) {
+    const p = cols[from]
+    if (!p.length) continue
+    const head = p[p.length - 1]
+    if (!head.faceUp) continue
+    for (let to = 0; to < COLS; to++) {
+      if (to === from) continue
+      const d = cols[to]
+      if (!d.length) { n++; continue }
+      const top = d[d.length - 1]
+      if (top.faceUp && top.rank === head.rank + 1) n++
+    }
+  }
+  return n
+}
+
 function newGame() {
   stopTimer()
   stopCelebration()
   if (deadlockTimer) { clearTimeout(deadlockTimer); deadlockTimer = null }
   if (dealTimer) { clearTimeout(dealTimer); dealTimer = null }
-  const deck = buildDeck()
-  columns.value = Array.from({ length: COLS }, () => [])
+  startDeadlockWatcher()
+
   const layers = Array.from({ length: COLS }, (_, c) => (c < 4 ? 6 : 5))
-  dealSeq = 0
-  // 逐轮扫过 10 列发牌（对齐参考站发牌顺序），列底牌朝上
-  for (let level = 0; level < 6; level++) {
-    for (let c = 0; c < COLS; c++) {
-      if (level >= layers[c]) continue
-      const card = deck.pop()
-      card.faceUp = level === layers[c] - 1
-      card.dealIndex = dealSeq++
-      columns.value[c].push(card)
+  let deck = buildDeck()
+  let laid = null
+  // 开局每列只有列底一张正面，很容易一上来就没得动。
+  // 这里连发几次，挑一个至少有 2 个接续机会的牌局，避免“开局即死局”。
+  for (let attempt = 0; attempt < 30; attempt++) {
+    deck = buildDeck()
+    laid = Array.from({ length: COLS }, () => [])
+    let seq = 0
+    for (let level = 0; level < 6; level++) {
+      for (let c = 0; c < COLS; c++) {
+        if (level >= layers[c]) continue
+        const card = deck.pop()
+        card.faceUp = level === layers[c] - 1
+        card.dealIndex = seq++
+        laid[c].push(card)
+      }
     }
+    if (openingMoves(laid) >= 2) break
   }
+  dealSeq = 0
+  for (const pile of laid) {
+    for (const card of pile) card.dealIndex = dealSeq++
+  }
+  columns.value = laid
   stock.value = deck
   foundation.value = 0
   completed.value = []
@@ -300,6 +335,7 @@ function newGame() {
   status.value = 'ready'
   homeAnim.value = false
   stall = 0
+  idleDeals = 0
   // 先铺好牌，等布局完成后测量牌堆到每张牌的真实偏移，再播飞牌动画
   fly.value = false
   dealing.value = false
@@ -391,6 +427,7 @@ function doMove(srcCol, idx, tcol, count) {
   // 连续很多步既没收组也没翻牌，就视为“局部能走、全局走不通”，由检测器兜底重排
   if (collected || revealed) stall = 0
   else stall++
+  if (collected || revealed) idleDeals = 0
   scheduleDeadlockCheck()
 }
 
@@ -576,7 +613,10 @@ function dealStock() {
   setTimeout(() => {
     sent.forEach(k => { k.fly = false })
     fly.value = false
-    scheduleDeadlockCheck()
+    // 补牌后如果还是一步都走不通，累计一次；能走通就清零
+    idleDeals = hasAnyMove() ? 0 : idleDeals + 1
+    if (idleDeals >= 2) rescueShuffle()
+    else scheduleDeadlockCheck()
   }, COLS * 40 + 550)
   for (let c = 0; c < COLS; c++) checkFoundation(c)
 }
@@ -624,17 +664,41 @@ function canDealNext(_list, stockLen = stock.value.length) {
 
 function scheduleDeadlockCheck() {
   if (deadlockTimer) clearTimeout(deadlockTimer)
-  deadlockTimer = setTimeout(checkDeadlock, 640)
+  deadlockTimer = setTimeout(checkDeadlock, 300)
+}
+
+// 死局检测不能只靠事件驱动：真正卡死的时候玩家一步都走不了，
+// 也就产生不了任何移动事件，检测器会永远等不到时机。这里加一个常驻轮询兜底。
+function startDeadlockWatcher() {
+  stopDeadlockWatcher()
+  deadlockWatcher = setInterval(checkDeadlock, 1200)
+}
+
+function stopDeadlockWatcher() {
+  if (deadlockWatcher) { clearInterval(deadlockWatcher); deadlockWatcher = null }
 }
 
 function checkDeadlock() {
   deadlockTimer = null
   if (status.value !== 'play' || dealing.value || fly.value || homeAnim.value) return
-  if (drag.value) { scheduleDeadlockCheck(); return }
-  // 牌堆还剩一整轮，玩家自己补一下就能继续，不算死局
-  if (canDealNext()) { stall = 0; return }
-  // 一步都动不了，或者连着几十步既没收组也没翻开新牌，都算走不下去
-  if (!hasAnyMove() || stall >= 50) rescueShuffle()
+  if (drag.value) return
+
+  const noMove = !hasAnyMove()
+  // 有牌可走、局面也在推进，就什么都不做
+  if (!noMove && stall < 40) return
+
+  if (noMove) {
+    // 牌堆还剩一整轮，补牌本身就是出路：提示他自己点，不替他重排
+    if (canDealNext() && idleDeals < 2) {
+      showHint('这一步没牌可接了，点右下角牌堆补一轮')
+      return
+    }
+    rescueShuffle()
+    return
+  }
+
+  // 还能小步挪，但连着 40 步既没收组也没翻开新牌，全局已经走不通了
+  rescueShuffle()
 }
 
 // 走不下去时重排剩余牌，并且必定送出一整组。
@@ -845,6 +909,7 @@ onMounted(fetchLeaderboard)
 onBeforeUnmount(() => {
   stopTimer()
   stopCelebration()
+  stopDeadlockWatcher()
   if (dealTimer) clearTimeout(dealTimer)
   if (hintTimer) clearTimeout(hintTimer)
   if (deadlockTimer) clearTimeout(deadlockTimer)
