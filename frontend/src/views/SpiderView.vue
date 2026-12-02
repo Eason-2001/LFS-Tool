@@ -125,6 +125,7 @@
 
 <script setup>
 import { ref, computed, onMounted, onBeforeUnmount, nextTick } from 'vue'
+import { pickSolvableDeal } from '../data/spiderDeals'
 import { request } from '../api/request'
 import { useAuth } from '../composables/useAuth'
 
@@ -252,8 +253,26 @@ async function submitScore() {
 }
 
 // ---------- 发牌 ----------
-function buildDeck() {
+function buildDeck(ranks) {
   const deck = []
+  // 有预生成的可解牌局时，严格按它的点数序列建牌；同一局里每个点数正好 8 张，
+  // 花色按出现次数轮流分配，保证视觉上有四种花色但规则上仍按点数连续收组
+  if (ranks && ranks.length === 104) {
+    const seen = {}
+    for (const rank of ranks) {
+      const k = (seen[rank] = (seen[rank] || 0) + 1)
+      const suit = SUITS[(k - 1) % SUITS.length]
+      deck.push({
+        id: cardId++,
+        suitFile: suit.file,
+        sym: suit.sym,
+        red: suit.red,
+        rank,
+        faceUp: false
+      })
+    }
+    return deck
+  }
   for (let copy = 0; copy < 2; copy++) {
     for (const suit of SUITS) {
       for (let rank = 1; rank <= 13; rank++) {
@@ -302,31 +321,50 @@ function newGame() {
   startDeadlockWatcher()
 
   const layers = Array.from({ length: COLS }, (_, c) => (c < 4 ? 6 : 5))
-  let deck = buildDeck()
   let laid = null
-  // 开局每列只有列底一张正面，很容易一上来就没得动。
-  // 这里连发几次，挑一个至少有 2 个接续机会的牌局，避免“开局即死局”。
-  for (let attempt = 0; attempt < 30; attempt++) {
-    deck = buildDeck()
+  // 优先用离线验证过的可解牌局：这些局都被求解器完整跑通过 8 组，
+  // 只要玩家走得对就一定赢得下来，这是「仿微软 Always-winnable」的核心
+  const solvable = pickSolvableDeal()
+  if (solvable) {
+    let deck = buildDeck(solvable)
     laid = Array.from({ length: COLS }, () => [])
-    let seq = 0
     for (let level = 0; level < 6; level++) {
       for (let c = 0; c < COLS; c++) {
         if (level >= layers[c]) continue
         const card = deck.pop()
         card.faceUp = level === layers[c] - 1
-        card.dealIndex = seq++
         laid[c].push(card)
       }
     }
-    if (openingMoves(laid) >= 2) break
+    columns.value = laid
+    stock.value = deck
+  } else {
+    // 兜底：库为空时随机发牌，并挑一个开局还有牌可动的
+    let deck = buildDeck()
+    for (let attempt = 0; attempt < 30; attempt++) {
+      deck = buildDeck()
+      laid = Array.from({ length: COLS }, () => [])
+      for (let level = 0; level < 6; level++) {
+        for (let c = 0; c < COLS; c++) {
+          if (level >= layers[c]) continue
+          const card = deck.pop()
+          card.faceUp = level === layers[c] - 1
+          laid[c].push(card)
+        }
+      }
+      if (openingMoves(laid) >= 2) break
+    }
+    columns.value = laid
+    stock.value = deck
   }
-  // dealIndex 在铺牌时就按「第1层扫10列 → 第2层扫10列」的顺序赋好了，
-  // 这里只累计总张数供动画时长使用，绝不能再重新编号，否则发牌顺序会变成一列一列往下发
+  // 按「第1层扫10列 → 第2层扫10列」的顺序统一编号，发牌动画才是逐轮横扫的节奏
   dealSeq = 0
-  for (const pile of laid) dealSeq += pile.length
-  columns.value = laid
-  stock.value = deck
+  for (let level = 0; level < 6; level++) {
+    for (let c = 0; c < COLS; c++) {
+      const card = laid[c][level]
+      if (card) card.dealIndex = dealSeq++
+    }
+  }
   foundation.value = 0
   completed.value = []
   selected.value = null
