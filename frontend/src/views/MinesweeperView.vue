@@ -25,7 +25,6 @@
           <button class="mode-btn" :class="{ flag: mode === 'flag' }" @click="toggleMode">
             {{ mode === 'flag' ? '🚩 插旗' : '⛏ 挖掘' }}
           </button>
-          <button class="hint-btn" @click="showHint">💡 提示</button>
           <button class="restart-btn" @click="newGame">🔄 重开</button>
         </div>
 
