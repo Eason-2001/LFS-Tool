@@ -334,9 +334,9 @@ function newGame() {
         const card = deck.pop()
         // 每列末尾两张都朝上（标准蜘蛛只露一张），可动牌从 10 张变 20 张，
         // 开局就能看见下一步怎么接，是难度最直接的一个下调
-        // 每列末尾三张朝上：可动牌 30 张，开局基本等于半明牌，
-        // 玩家不用试探就知道能不能接，这一步把「干了半天没进展」直接掐掉
-        card.faceUp = level >= layers[c] - 3
+        // 每列末尾四张朝上：54 张开局牌里 40 张直接可见，
+        // 只剩最底下两张要翻，玩家基本不用试探就能规划整条接龙
+        card.faceUp = level >= layers[c] - 4
         laid[c].push(card)
       }
     }
@@ -352,7 +352,7 @@ function newGame() {
         for (let c = 0; c < COLS; c++) {
           if (level >= layers[c]) continue
           const card = deck.pop()
-          card.faceUp = level >= layers[c] - 3
+          card.faceUp = level >= layers[c] - 4
           laid[c].push(card)
         }
       }
@@ -728,7 +728,7 @@ function checkDeadlock() {
 
   const noMove = !hasAnyMove()
   // 有牌可走、而且最近也收到过组，就什么都不做
-  if (!noMove && stall < 10) return
+  if (!noMove && stall < 8) return
 
   if (noMove) {
     // 牌堆还剩一整轮，补牌本身就是出路：提示他自己点，不替他重排
