@@ -25,8 +25,11 @@
           <button class="mode-btn" :class="{ flag: mode === 'flag' }" @click="toggleMode">
             {{ mode === 'flag' ? '🚩 插旗' : '⛏ 挖掘' }}
           </button>
+          <button class="hint-btn" @click="showHint">💡 提示</button>
           <button class="restart-btn" @click="newGame">🔄 重开</button>
         </div>
+
+        <p v-if="notice" class="notice">{{ notice }}</p>
 
         <!-- 棋盘 -->
         <div class="board" :style="boardStyle">
@@ -114,7 +117,7 @@ function onAvatarError(e) {
 const LEVELS = {
   easy: { rows: 9, cols: 9, mines: 10, label: '初级', cell: 40 },
   medium: { rows: 16, cols: 16, mines: 40, label: '中级', cell: 34 },
-  hard: { rows: 16, cols: 24, mines: 99, label: '高级', cell: 29 }
+  hard: { rows: 16, cols: 24, mines: 70, label: '高级', cell: 29 }
 }
 
 const level = ref('easy')
@@ -124,12 +127,15 @@ const status = ref('ready')
 const time = ref(0)
 const mode = ref('reveal') // reveal 挖掘 | flag 插旗
 const flagCount = ref(0)
+// 顶部一行小提示，几秒后自动消失
+const notice = ref('')
 
 const leaderboard = ref([])
 const me = ref(null)
 
 let timerId = null
 let pressTimer = null
+let noticeTimer = null
 let longPressed = false
 
 const cfg = computed(() => LEVELS[level.value])
@@ -182,6 +188,7 @@ function newGame() {
   flagCount.value = 0
   status.value = 'ready'
   mode.value = 'reveal'
+  notice.value = ''
   const { rows, cols } = cfg.value
   board.value = Array.from({ length: rows }, () =>
     Array.from({ length: cols }, () => ({
@@ -194,8 +201,18 @@ function newGame() {
   )
 }
 
-// 首点后再布雷，并排除首点及其周围，保证第一下不踩雷
-function placeMines(safeR, safeC) {
+function showNotice(text) {
+  notice.value = text
+  if (noticeTimer) clearTimeout(noticeTimer)
+  noticeTimer = setTimeout(() => { notice.value = '' }, 2200)
+}
+
+function clearMines() {
+  board.value.forEach((row) => row.forEach((cell) => { cell.mine = false; cell.adjacent = 0 }))
+}
+
+// 随机撒雷：首点及其周围 3×3 不放雷，保证第一下一定开出一片空地
+function scatterMines(safeR, safeC) {
   const { rows, cols, mines } = cfg.value
   const forbidden = new Set()
   for (let dr = -1; dr <= 1; dr++) {
@@ -215,13 +232,152 @@ function placeMines(safeR, safeC) {
     board.value[r][c].mine = true
     placed++
   }
-  // 统计每格周围雷数
   for (let r = 0; r < rows; r++) {
     for (let c = 0; c < cols; c++) {
       if (board.value[r][c].mine) continue
       board.value[r][c].adjacent = neighbors(r, c).filter(([nr, nc]) => board.value[nr][nc].mine).length
     }
   }
+}
+
+// 纯逻辑推演：只用数字格给出的确定性信息往前走，完全不靠猜
+// 规则一：邻近雷已标全 → 其余未知格必定安全；未知数等于剩余雷数 → 全是雷
+// 规则二：两个数字格的未知集互相包含 → 差集里的雷数也能算出来
+// 返回 ok 表示整局能不能被推完，firstSafe 是某个 100% 安全的格子
+function logicRun(initial) {
+  const { rows, cols } = cfg.value
+  const R = new Uint8Array(rows * cols)
+  const F = new Uint8Array(rows * cols)
+  const id = (r, c) => r * cols + c
+  const b = board.value
+  let hitMine = false
+  let firstSafe = null
+
+  const flood = (r, c) => {
+    const stack = [[r, c]]
+    while (stack.length) {
+      const [cr, cc] = stack.pop()
+      const i = id(cr, cc)
+      if (R[i] || F[i]) continue
+      if (b[cr][cc].mine) { hitMine = true; return }
+      R[i] = 1
+      if (b[cr][cc].adjacent === 0) {
+        for (const [nr, nc] of neighbors(cr, cc)) {
+          const j = id(nr, nc)
+          if (!R[j] && !F[j] && !b[nr][nc].mine) stack.push([nr, nc])
+        }
+      }
+    }
+  }
+
+  for (const [r, c] of initial) flood(r, c)
+  if (hitMine) return { ok: false, firstSafe: null, opened: 0, total: 0 }
+
+  const unknownOf = (r, c) => neighbors(r, c).filter(([nr, nc]) => !R[id(nr, nc)] && !F[id(nr, nc)])
+  const flagNear = (r, c) => neighbors(r, c).filter(([nr, nc]) => F[id(nr, nc)]).length
+  const openNumbers = () => {
+    const list = []
+    for (let r = 0; r < rows; r++) {
+      for (let c = 0; c < cols; c++) if (R[id(r, c)] && b[r][c].adjacent > 0) list.push([r, c])
+    }
+    return list
+  }
+
+  for (let loop = 0; loop < 400; loop++) {
+    let changed = false
+    for (const [r, c] of openNumbers()) {
+      const u = unknownOf(r, c)
+      if (!u.length) continue
+      const rem = b[r][c].adjacent - flagNear(r, c)
+      if (rem === 0) {
+        for (const [nr, nc] of u) {
+          if (!firstSafe) firstSafe = [nr, nc]
+          flood(nr, nc)
+        }
+        changed = true
+      } else if (rem === u.length) {
+        for (const [nr, nc] of u) F[id(nr, nc)] = 1
+        changed = true
+      }
+      if (hitMine) return { ok: false, firstSafe: null, opened: 0, total: 0 }
+    }
+    if (changed) continue
+    const nums = openNumbers()
+    for (const a of nums) {
+      for (const d of nums) {
+        if (a === d) continue
+        if (Math.abs(a[0] - d[0]) > 2 || Math.abs(a[1] - d[1]) > 2) continue
+        const ua = unknownOf(a[0], a[1])
+        const ud = unknownOf(d[0], d[1])
+        if (!ua.length || ud.length <= ua.length) continue
+        const setA = new Set(ua.map(([r, c]) => id(r, c)))
+        if (!ud.every(([r, c]) => setA.has(id(r, c)))) continue
+        const diff = ud.filter(([r, c]) => !setA.has(id(r, c)))
+        if (!diff.length) continue
+        const rd = (b[d[0]][d[1]].adjacent - flagNear(d[0], d[1])) - (b[a[0]][a[1]].adjacent - flagNear(a[0], a[1]))
+        if (rd === 0) {
+          for (const [nr, nc] of diff) {
+            if (!firstSafe) firstSafe = [nr, nc]
+            flood(nr, nc)
+          }
+          changed = true
+        } else if (rd === diff.length) {
+          for (const [nr, nc] of diff) F[id(nr, nc)] = 1
+          changed = true
+        }
+        if (hitMine) return { ok: false, firstSafe: null, opened: 0, total: 0 }
+      }
+    }
+    if (!changed) break
+  }
+
+  let opened = 0
+  let total = 0
+  for (let r = 0; r < rows; r++) {
+    for (let c = 0; c < cols; c++) {
+      if (b[r][c].mine) continue
+      total++
+      if (R[id(r, c)]) opened++
+    }
+  }
+  return { ok: opened === total, firstSafe, opened, total }
+}
+
+// 首点后再布雷：反复重撒，直到这一局用纯逻辑就能推完，彻底不留必须猜的时刻
+function placeMines(safeR, safeC) {
+  const TRIES = 140
+  for (let i = 0; i < TRIES; i++) {
+    clearMines()
+    scatterMines(safeR, safeC)
+    if (logicRun([[safeR, safeC]]).ok) return
+  }
+}
+
+// 提示：算出当前局面下一个 100% 安全的格子并替你点开
+function showHint() {
+  if (status.value === 'win' || status.value === 'over') {
+    showNotice('本局已结束，开新局再提示')
+    return
+  }
+  if (status.value === 'ready') {
+    revealCell(Math.floor(cfg.value.rows / 2), Math.floor(cfg.value.cols / 2))
+    return
+  }
+  const opened = []
+  board.value.forEach((row, r) => row.forEach((cell, c) => { if (cell.revealed) opened.push([r, c]) }))
+  const res = logicRun(opened)
+  if (!res.firstSafe) {
+    showNotice('这一局暂时没有可确定的格子')
+    return
+  }
+  const [r, c] = res.firstSafe
+  const cell = board.value[r][c]
+  if (cell.flagged) {
+    cell.flagged = false
+    flagCount.value -= 1
+    showNotice('已清掉一处标错的旗')
+  }
+  revealCell(r, c)
 }
 
 function revealCell(r, c) {
@@ -415,6 +571,7 @@ onBeforeUnmount(stopTimer)
 
 .level-btn,
 .mode-btn,
+.hint-btn,
 .restart-btn {
   border: 1px solid rgba(134, 59, 255, 0.35);
   background: rgba(134, 59, 255, 0.1);
@@ -434,6 +591,19 @@ onBeforeUnmount(stopTimer)
   background: rgba(224, 82, 82, 0.18);
   border-color: rgba(224, 82, 82, 0.4);
   color: #ffb3b3;
+}
+
+.hint-btn {
+  background: rgba(255, 196, 87, 0.12);
+  border-color: rgba(255, 196, 87, 0.38);
+  color: #ffd98a;
+}
+
+.notice {
+  margin: 10px 0 0;
+  font-size: 13px;
+  color: #ffd98a;
+  text-align: center;
 }
 
 .board {
